@@ -111,7 +111,6 @@ extern int32 debugFlag;
 #define KB_SENDLEDS    5
 #define KB_PARSESTATE  6
 #define KB_EVENTS_RDY  7
-
 /* Byte 1 of the keyboard's PBUS frame is the current scancode byte.
    When no scancode is in flight, the keyboard transmits 0x00. */
 #define KB_LASTBYTE_OFFSET   1
@@ -253,6 +252,7 @@ Err KeyboardDriver(PodInterface *interfaceStruct)
     parseState = (parseState & ~PARSE_LASTBYTE_MASK)
                | (((uint32)inByte) << PARSE_LASTBYTE_SHIFT);
     pod->pod_PrivateData[KB_PARSESTATE] = parseState;
+
     pod->pod_EventsReady[0] = events;
     pod->pod_PrivateData[KB_EVENTS_RDY] = events;
     break;
@@ -319,6 +319,7 @@ Err KeyboardDriver(PodInterface *interfaceStruct)
         memcpy(ked->ked_KeyMatrix, matrix, sizeof ked->ked_KeyMatrix);
       }
     }
+
     break;
   case PD_ProcessCommand:
     interfaceStruct->pi_CommandOutLen = 0;
