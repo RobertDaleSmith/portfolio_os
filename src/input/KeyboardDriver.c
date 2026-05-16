@@ -111,6 +111,14 @@ extern int32 debugFlag;
 #define KB_SENDLEDS    5
 #define KB_PARSESTATE  6
 #define KB_EVENTS_RDY  7
+#define KB_PAUSE_TIMER 8   /* frames left to hold synthetic Pause press */
+/* Synthetic scancode for the Pause/Break key. Pause is the ONLY PS/2
+ * Set 2 key that uses the E1 multibyte prefix instead of a single
+ * scancode, so it has no natural matrix bit. We pick 0x84 -- not used
+ * by any standard PS/2 Set 2 key -- and pulse it for a few frames
+ * when the full E1 14 77 E1 F0 14 F0 77 sequence completes. */
+#define KB_SC_PAUSE    0x84
+#define KB_PAUSE_HOLD_FRAMES 2
 /* Byte 1 of the keyboard's PBUS frame is the current scancode byte.
    When no scancode is in flight, the keyboard transmits 0x00. */
 #define KB_LASTBYTE_OFFSET   1
@@ -118,6 +126,11 @@ extern int32 debugFlag;
 /* Parser state -- the lower nibble holds flag bits. */
 #define PARSE_RELEASE   0x01u   /* next byte is a release scancode */
 #define PARSE_EXTENDED  0x02u   /* next byte is an E0-prefixed key */
+#define PARSE_E1        0x04u   /* inside an E1 (Pause/Break) sequence */
+/* Lower nibble of the upper byte counts how many more bytes of the
+ * E1 sequence we still need to swallow. E1 starts the count at 7. */
+#define PARSE_E1_COUNT_MASK  0xF0u
+#define PARSE_E1_COUNT_SHIFT 4
 /* Upper byte caches the last consumed scancode-byte so we ignore
    stale repeats (the keyboard transmits the same byte until a new
    one is available). */
@@ -137,7 +150,8 @@ extern int32 debugFlag;
 #define KBSTAT_FAILURE  0xFD
 #define KBSTAT_RESEND   0xFE
 
-#define KBSCAN_EXTPREFIX 0xE0  /* PS/2 extended-key prefix */
+#define KBSCAN_EXTPREFIX   0xE0  /* PS/2 extended-key prefix */
+#define KBSCAN_PAUSE_PREFIX 0xE1  /* PS/2 Pause/Break key prefix */
 
 static void StampFrame(EventFrame *thisFrame, Pod *thisPod) {
   thisFrame->ef_PodNumber = thisPod->pod_Number;
@@ -195,18 +209,73 @@ Err KeyboardDriver(PodInterface *interfaceStruct)
 
     events = EVENTBIT0_KeyboardDataArrived;  /* heartbeat, every frame */
 
+    /* Pause-pulse countdown. When set, decrement; clear synthetic
+     * Pause bit when timer expires so the user-side sees a clean
+     * press -> release transition. Runs every parse tick, regardless
+     * of new wire data. */
+    {
+      uint32 ptimer = pod->pod_PrivateData[KB_PAUSE_TIMER];
+      if (ptimer > 0) {
+        ptimer--;
+        if (ptimer == 0) {
+          int idx  = KB_SC_PAUSE >> 5;
+          uint32 m = 1u << (KB_SC_PAUSE & 0x1F);
+          matrix[idx] &= ~m;
+          events |= EVENTBIT0_KeyboardKeyReleased
+                  | EVENTBIT0_KeyboardUpdate;
+        }
+        pod->pod_PrivateData[KB_PAUSE_TIMER] = ptimer;
+      }
+    }
+
     /* Only act on a NEW byte. The keyboard repeats its most-recent
        byte until a new event arrives. */
     if (inByte != 0 && inByte != lastByte) {
+      /* PS/2 E1 (Pause/Break) prefix sequence:
+       *   make:  E1 14 77 E1 F0 14 F0 77    (8 bytes, no break code)
+       * Once we see E1 we swallow the next 7 bytes wholesale and pulse
+       * a synthetic Pause scancode (KB_SC_PAUSE = 0x84). Skips the
+       * normal parser dispatch so the embedded 14 / 77 / F0 don't
+       * pollute the key matrix. */
+      if (parseState & PARSE_E1) {
+        uint8 cnt = (uint8)((parseState & PARSE_E1_COUNT_MASK)
+                            >> PARSE_E1_COUNT_SHIFT);
+        if (cnt > 0) {
+          cnt--;
+          parseState = (parseState & ~PARSE_E1_COUNT_MASK)
+                     | ((uint32)cnt << PARSE_E1_COUNT_SHIFT);
+        }
+        if (cnt == 0) {
+          /* Sequence complete. Fire synthetic Pause press, start the
+           * release-timer that auto-clears the bit. */
+          int idx  = KB_SC_PAUSE >> 5;
+          uint32 m = 1u << (KB_SC_PAUSE & 0x1F);
+          matrix[idx] |= m;
+          events |= EVENTBIT0_KeyboardKeyPressed
+                  | EVENTBIT0_KeyboardUpdate;
+          pod->pod_PrivateData[KB_PAUSE_TIMER] = KB_PAUSE_HOLD_FRAMES;
+          parseState &= ~PARSE_E1;
+        }
+        /* Stash the consumed byte as last-byte and skip the normal
+         * dispatch. */
+        goto stash_last_byte;
+      }
       switch (inByte) {
       case KBSTAT_INITOK:
         /* Handshake reply. Clear matrix, reset parser. */
         memset(matrix, 0, 32);
-        parseState &= ~(PARSE_RELEASE | PARSE_EXTENDED);
+        parseState &= ~(PARSE_RELEASE | PARSE_EXTENDED | PARSE_E1
+                       | PARSE_E1_COUNT_MASK);
         events |= EVENTBIT0_KeyboardUpdate;
         break;
       case KBSCAN_EXTPREFIX:
         parseState |= PARSE_EXTENDED;
+        break;
+      case KBSCAN_PAUSE_PREFIX:
+        /* Enter Pause sequence: 7 more bytes to consume. */
+        parseState |= PARSE_E1;
+        parseState = (parseState & ~PARSE_E1_COUNT_MASK)
+                   | ((uint32)7u << PARSE_E1_COUNT_SHIFT);
         break;
       case KBSTAT_KEYUP:
         parseState |= PARSE_RELEASE;
@@ -215,7 +284,8 @@ Err KeyboardDriver(PodInterface *interfaceStruct)
       case KBSTAT_RESEND:
       case KBSTAT_OVERRUN:
         /* Error byte -- drop in-progress key state. */
-        parseState &= ~(PARSE_RELEASE | PARSE_EXTENDED);
+        parseState &= ~(PARSE_RELEASE | PARSE_EXTENDED | PARSE_E1
+                       | PARSE_E1_COUNT_MASK);
         break;
       default:
         /* Regular scancode. Set/clear the corresponding bit. */
@@ -249,6 +319,7 @@ Err KeyboardDriver(PodInterface *interfaceStruct)
       }
     }
 
+  stash_last_byte:
     parseState = (parseState & ~PARSE_LASTBYTE_MASK)
                | (((uint32)inByte) << PARSE_LASTBYTE_SHIFT);
     pod->pod_PrivateData[KB_PARSESTATE] = parseState;
