@@ -112,6 +112,9 @@ extern int32 debugFlag;
 #define KB_PARSESTATE  6
 #define KB_EVENTS_RDY  7
 #define KB_PAUSE_TIMER 8   /* frames left to hold synthetic Pause press */
+#define KB_CAPS_STATE  9   /* persistent caps-lock toggle */
+#define KB_CHAR_LATCH 10   /* latched CharacterEventData for the next emit */
+#define KB_CHAR_MODS  11
 /* Synthetic scancode for the Pause/Break key. Pause is the ONLY PS/2
  * Set 2 key that uses the E1 multibyte prefix instead of a single
  * scancode, so it has no natural matrix bit. We pick 0x84 -- not used
@@ -152,6 +155,39 @@ extern int32 debugFlag;
 
 #define KBSCAN_EXTPREFIX   0xE0  /* PS/2 extended-key prefix */
 #define KBSCAN_PAUSE_PREFIX 0xE1  /* PS/2 Pause/Break key prefix */
+
+/* PS/2 Set 2 -> ASCII decode tables. Both 128 entries, indexed by
+ * the base (non-E0) scancode. Bytes left at 0 are non-printing keys
+ * (modifiers, function keys, dead lookups) and don't emit a
+ * CharacterEntered event. */
+static const uint8 PS2_SC_TO_ASCII[128] = {
+  /* 0x00 */ 0,0,0,0,0,0,0,0,  0,0,0,0,0,0,'`',0,
+  /* 0x10 */ 0,0,0,0,0,'q','1',0,  0,0,'z','s','a','w','2',0,
+  /* 0x20 */ 0,'c','x','d','e','4','3',0,  0,' ','v','f','t','r','5',0,
+  /* 0x30 */ 0,'n','b','h','g','y','6',0,  0,0,'m','j','u','7','8',0,
+  /* 0x40 */ 0,',','k','i','o','0','9',0,  0,'.','/','l',';','p','-',0,
+  /* 0x50 */ 0,0,'\'',0,'[','=',0,0,        0,0,'\n',']',0,'\\',0,0,
+  /* 0x60 */ 0,0,0,0,0,0,'\b',0,            0,0,0,0,0,0,0,0,
+  /* 0x70 */ 0,0,0,0,0,0,0x1B,0,            0,0,0,0,0,0,0,0
+};
+
+static const uint8 PS2_SC_TO_ASCII_SHIFTED[128] = {
+  /* 0x00 */ 0,0,0,0,0,0,0,0,  0,0,0,0,0,0,'~',0,
+  /* 0x10 */ 0,0,0,0,0,'Q','!',0,  0,0,'Z','S','A','W','@',0,
+  /* 0x20 */ 0,'C','X','D','E','$','#',0,  0,' ','V','F','T','R','%',0,
+  /* 0x30 */ 0,'N','B','H','G','Y','^',0,  0,0,'M','J','U','&','*',0,
+  /* 0x40 */ 0,'<','K','I','O',')','(',0,  0,'>','?','L',':','P','_',0,
+  /* 0x50 */ 0,0,'"',0,'{','+',0,0,         0,0,'\n','}',0,'|',0,0,
+  /* 0x60 */ 0,0,0,0,0,0,'\b',0,            0,0,0,0,0,0,0,0,
+  /* 0x70 */ 0,0,0,0,0,0,0x1B,0,            0,0,0,0,0,0,0,0
+};
+
+/* Modifier scancodes (base / E0-extended share the same key role). */
+#define KBSC_LSHIFT 0x12
+#define KBSC_RSHIFT 0x59
+#define KBSC_LCTRL  0x14
+#define KBSC_LALT   0x11
+#define KBSC_CAPS   0x58
 
 static void StampFrame(EventFrame *thisFrame, Pod *thisPod) {
   thisFrame->ef_PodNumber = thisPod->pod_Number;
@@ -310,6 +346,54 @@ Err KeyboardDriver(PodInterface *interfaceStruct)
             if (!(matrix[idx] & mask)) {
               events |= EVENTBIT0_KeyboardKeyPressed
                       | EVENTBIT0_KeyboardUpdate;
+              /* Caps-lock toggle on fresh press (state is the
+               * persistent indicator; LED sync is up to the host
+               * sending SetLEDs). */
+              if (scanCode == KBSC_CAPS) {
+                pod->pod_PrivateData[KB_CAPS_STATE] ^= 1;
+              }
+              /* CharacterEntered decode -- only for base scancodes
+               * (not E0-extended), and only on the press transition
+               * so repeat is controlled by the host. Modifier keys
+               * themselves don't generate characters. */
+              if (!(parseState & PARSE_EXTENDED) && scanCode < 0x80
+                  && scanCode != KBSC_LSHIFT && scanCode != KBSC_RSHIFT
+                  && scanCode != KBSC_LCTRL  && scanCode != KBSC_LALT
+                  && scanCode != KBSC_CAPS) {
+                uint32 mods = 0;
+                /* Shift state: either shift held. */
+                if ((matrix[KBSC_LSHIFT >> 5] & (1u << (KBSC_LSHIFT & 0x1F)))
+                 || (matrix[KBSC_RSHIFT >> 5] & (1u << (KBSC_RSHIFT & 0x1F))))
+                  mods |= KBM_SHIFT;
+                if ((matrix[KBSC_LCTRL >> 5] & (1u << (KBSC_LCTRL & 0x1F)))
+                 || (matrix[(KBSC_LCTRL|0x80) >> 5]
+                     & (1u << ((KBSC_LCTRL|0x80) & 0x1F))))
+                  mods |= KBM_CTRL;
+                if ((matrix[KBSC_LALT >> 5] & (1u << (KBSC_LALT & 0x1F)))
+                 || (matrix[(KBSC_LALT|0x80) >> 5]
+                     & (1u << ((KBSC_LALT|0x80) & 0x1F))))
+                  mods |= KBM_ALT;
+                if (pod->pod_PrivateData[KB_CAPS_STATE])
+                  mods |= KBM_CAPSLOCK;
+                {
+                  /* Letters honour shift XOR caps-lock; other keys
+                   * use the shift table only when shift is held. */
+                  uint8 base    = PS2_SC_TO_ASCII[scanCode];
+                  uint8 shifted = PS2_SC_TO_ASCII_SHIFTED[scanCode];
+                  uint8 ch      = base;
+                  int   isLetter = (base >= 'a' && base <= 'z');
+                  int   useShifted = (mods & KBM_SHIFT) ? 1 : 0;
+                  if (isLetter && (mods & KBM_CAPSLOCK)) useShifted ^= 1;
+                  if (useShifted && shifted) ch = shifted;
+                  if (ch && (mods & KBM_CTRL) && isLetter)
+                    ch = (uint8)(base - 'a' + 1);  /* Ctrl-A..Z -> 0x01..0x1A */
+                  if (ch) {
+                    pod->pod_PrivateData[KB_CHAR_LATCH] = ch;
+                    pod->pod_PrivateData[KB_CHAR_MODS]  = mods;
+                    events |= EVENTBIT0_CharacterEntered;
+                  }
+                }
+              }
             }
             matrix[idx] |= mask;
           }
@@ -388,6 +472,28 @@ Err KeyboardDriver(PodInterface *interfaceStruct)
         StampFrame(thisFrame, pod);
         ked = (KeyboardEventData *)&thisFrame->ef_EventData[0];
         memcpy(ked->ked_KeyMatrix, matrix, sizeof ked->ked_KeyMatrix);
+      }
+    }
+
+    /* High-level CharacterEntered emission. Set during PD_ParsePodInput
+     * when a printable key transitioned to "pressed" -- ships a single
+     * ASCII char + modifier-bit summary so apps that just want text
+     * input don't need to walk the scancode matrix themselves. The
+     * API (EVENTNUM_CharacterEntered, CharacterEventData) was defined
+     * in late-1.x portfolio_os and inherited by M2 but the original
+     * authors never shipped a driverlet that fired it. */
+    if (events & EVENTBIT0_CharacterEntered) {
+      thisFrame = (*interfaceStruct->pi_InitFrame)
+                    (EVENTNUM_CharacterEntered,
+                     sizeof (CharacterEventData),
+                     &interfaceStruct->pi_NextFrame,
+                     &interfaceStruct->pi_EndOfFrameArea);
+      if (thisFrame) {
+        CharacterEventData *ced;
+        StampFrame(thisFrame, pod);
+        ced = (CharacterEventData *)&thisFrame->ef_EventData[0];
+        ced->ced_CharacterTyped = pod->pod_PrivateData[KB_CHAR_LATCH];
+        ced->ced_ModifierKeys   = pod->pod_PrivateData[KB_CHAR_MODS];
       }
     }
 
